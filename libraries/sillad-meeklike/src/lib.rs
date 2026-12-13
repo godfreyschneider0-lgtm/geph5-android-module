@@ -26,9 +26,29 @@ use sillad::{Pipe, dialer::Dialer, listener::Listener};
 /// Configuration for Meeklike
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, Hash, PartialEq)]
 pub struct MeeklikeConfig {
+    #[serde(deserialize_with = "deserialize_max_inflight")]
     pub max_inflight: usize,
+    #[serde(deserialize_with = "deserialize_mss")]
     pub mss: usize,
     pub base64: bool,
+}
+
+fn deserialize_max_inflight<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    let count = usize::deserialize(de)?;
+    if !(1..=256).contains(&count) {
+        return Err(serde::de::Error::custom(
+            "max_inflight must be between 1 and 256",
+        ));
+    }
+    Ok(count)
+}
+
+fn deserialize_mss<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    let size = usize::deserialize(de)?;
+    if !(1..=65535).contains(&size) {
+        return Err(serde::de::Error::custom("mss must be between 1 and 65535"));
+    }
+    Ok(size)
 }
 
 impl Default for MeeklikeConfig {

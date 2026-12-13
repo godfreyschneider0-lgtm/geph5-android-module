@@ -4,7 +4,7 @@ members = ["libraries/*", "binaries/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.5"
+version = "0.5.7"
 repository = "https://github.com/geph-official/geph5"
 license = "ISC"
 edition = "2024"
@@ -25,9 +25,6 @@ lto = "thin"
 [profile.dev]
 panic = "abort"
 opt-level = 1
-
-[profile.dev.package.num-bigint-dig]
-opt-level = 3
 
 
 [profile.release-dbg]

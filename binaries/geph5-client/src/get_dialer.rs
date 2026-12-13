@@ -1,7 +1,11 @@
-use std::time::{Duration, Instant};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use anyctx::AnyCtx;
 use anyhow::Context;
+use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use geph5_broker_protocol::{
     DOMAIN_EXIT_ROUTE, ExitConstraint, ExitDescriptor, ExitRouteDescriptor, GetExitRouteArgs,
@@ -9,7 +13,10 @@ use geph5_broker_protocol::{
 };
 use isocountry::CountryCode;
 use rand::seq::IndexedRandom;
-use sillad::dialer::{DialerExt, DynDialer, FailingDialer};
+use sillad::{
+    Pipe,
+    dialer::{Dialer, DialerExt, DynDialer, FailingDialer},
+};
 
 use crate::bound_dialer::BoundTcpDialer;
 use sillad_conntest::ConnTestDialer;
@@ -22,8 +29,8 @@ use crate::{
     broker::broker_client,
     client::{Config, CtxField},
     device_metadata::get_device_metadata,
-    dial_logging::logged,
-    early_death::EARLY_DEATHS,
+    dial_logging::{logged_branch, tagged_stage},
+    early_death::{EARLY_DEATHS, EarlyDeathTracker},
     route_cache::{read_cached_exit_route, write_cached_exit_route},
 };
 
@@ -35,13 +42,148 @@ static RECENT_EXIT_ROUTE: CtxField<moka::future::Cache<(), ExitRouteDescriptor>>
         .build()
 };
 
-fn route_subtree_json(route: &RouteDescriptor) -> String {
-    serde_json::to_string(route).expect("route subtree must serialize")
+fn format_exit_label(exit: &ExitDescriptor) -> String {
+    let ip = exit.b2e_listen.ip();
+    if exit.city.is_empty() {
+        ip.to_string()
+    } else {
+        format!("{}/{ip}", exit.city)
+    }
 }
+
+fn format_route_branch(route: &RouteDescriptor) -> String {
+    match route {
+        RouteDescriptor::Tcp(addr) => format!("tcp/{addr}"),
+        RouteDescriptor::ConnTest { lower, .. } => format_route_branch(lower),
+        RouteDescriptor::Sosistab3 { lower, .. } => match lower.as_ref() {
+            RouteDescriptor::Tcp(addr) => format!("sosistab3/{addr}"),
+            other => format!("sosistab3({})", format_route_branch(other)),
+        },
+        RouteDescriptor::PlainTls { sni_domain, lower } => {
+            let tls = match sni_domain {
+                Some(sni) => format!("tls:{sni}"),
+                None => "tls".to_string(),
+            };
+            match lower.as_ref() {
+                RouteDescriptor::Tcp(addr) => format!("{tls}/{addr}"),
+                other => format!("{tls}({})", format_route_branch(other)),
+            }
+        }
+        RouteDescriptor::Hex { lower } => match lower.as_ref() {
+            RouteDescriptor::Tcp(addr) => format!("hex/{addr}"),
+            other => format!("hex({})", format_route_branch(other)),
+        },
+        RouteDescriptor::Meeklike { lower, .. } => match lower.as_ref() {
+            RouteDescriptor::Tcp(addr) => format!("meeklike/{addr}"),
+            other => format!("meeklike({})", format_route_branch(other)),
+        },
+        RouteDescriptor::Timeout {
+            milliseconds,
+            lower,
+        } => format!("timeout({milliseconds}ms) {}", format_route_branch(lower)),
+        RouteDescriptor::Delay {
+            milliseconds: 0,
+            lower,
+        } => format_route_branch(lower),
+        RouteDescriptor::Delay {
+            milliseconds,
+            lower,
+        } => format!("delay({milliseconds}ms) {}", format_route_branch(lower)),
+        RouteDescriptor::Fallback(branches) => {
+            let parts: Vec<String> = branches.iter().map(format_route_branch).collect();
+            format!("fallback[{}]", parts.join(" -> "))
+        }
+        RouteDescriptor::Race(branches) => {
+            let parts: Vec<String> = branches.iter().map(format_route_branch).collect();
+            format!("race[{}]", parts.join(", "))
+        }
+        RouteDescriptor::Other(_) => "other".to_string(),
+    }
+}
+
+fn route_leaf_endpoint(route: &RouteDescriptor) -> Option<SocketAddr> {
+    match route {
+        RouteDescriptor::Tcp(addr) => Some(*addr),
+        RouteDescriptor::Sosistab3 { lower, .. }
+        | RouteDescriptor::PlainTls { lower, .. }
+        | RouteDescriptor::Timeout { lower, .. }
+        | RouteDescriptor::Delay { lower, .. }
+        | RouteDescriptor::ConnTest { lower, .. }
+        | RouteDescriptor::Hex { lower }
+        | RouteDescriptor::Meeklike { lower, .. } => route_leaf_endpoint(lower),
+        RouteDescriptor::Race(_) | RouteDescriptor::Fallback(_) | RouteDescriptor::Other(_) => None,
+    }
+}
+
+fn summarize_route_branches(
+    route: &RouteDescriptor,
+    inherited_delay_ms: u64,
+    early_deaths: &EarlyDeathTracker,
+    out: &mut Vec<String>,
+) {
+    match route {
+        RouteDescriptor::Race(branches) => {
+            for b in branches {
+                summarize_route_branches(b, inherited_delay_ms, early_deaths, out);
+            }
+        }
+        RouteDescriptor::Delay {
+            milliseconds,
+            lower,
+        } => {
+            summarize_route_branches(
+                lower,
+                inherited_delay_ms + u64::from(*milliseconds),
+                early_deaths,
+                out,
+            );
+        }
+        other => {
+            let mut label = format_route_branch(other);
+            if inherited_delay_ms > 0 {
+                label = format!("+{inherited_delay_ms}ms {label}");
+            }
+            if route_leaf_endpoint(other).is_some_and(|addr| early_deaths.is_penalized(addr)) {
+                label.push_str(" [penalized]");
+            }
+            out.push(label);
+        }
+    }
+}
+
+fn log_route_ready(ctx: &AnyCtx<Config>, source: &'static str, exit_route: &ExitRouteDescriptor) {
+    let combined = combine_exit_route(
+        exit_route.exit.clone(),
+        exit_route.route.clone(),
+        ctx.init().allow_direct,
+    );
+    let mut branches = Vec::new();
+    summarize_route_branches(&combined, 0, ctx.get(EARLY_DEATHS), &mut branches);
+    tracing::info!(
+        source,
+        exit = %format_exit_label(&exit_route.exit),
+        direct = ctx.init().allow_direct,
+        branch_count = branches.len(),
+        branches = %branches.join(", "),
+        "exit route ready"
+    );
+}
+
+const PREFERRED_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 
 /// Gets a sillad Dialer that produces a single, pre-authentication pipe, as well as the public key.
 pub async fn get_dialer(
     ctx: &AnyCtx<Config>,
+) -> anyhow::Result<(VerifyingKey, ExitDescriptor, DynDialer)> {
+    get_dialer_preferring(ctx, None).await
+}
+
+/// Like [`get_dialer`], but when `preferred_addr` is present (and not penalized),
+/// tries that endpoint's route branch alone first and falls back to the full route
+/// only if it fails or takes longer than [`PREFERRED_FALLBACK_DELAY`].
+pub async fn get_dialer_preferring(
+    ctx: &AnyCtx<Config>,
+    preferred_addr: Option<SocketAddr>,
 ) -> anyhow::Result<(VerifyingKey, ExitDescriptor, DynDialer)> {
     if let Some(forced) = &ctx.init().diagnostic_route {
         // Never consult the route cache, request another route, or add a direct
@@ -82,12 +224,7 @@ pub async fn get_dialer(
                 load: 0.0,
                 expiry: 0,
             },
-            logged(
-                "overall",
-                route_subtree_json(&direct_route),
-                route_to_dialer(ctx, &direct_route),
-            )
-            .dynamic(),
+            route_to_dialer(ctx, &direct_route),
         ));
     }
 
@@ -99,10 +236,10 @@ pub async fn get_dialer(
     let exit_route = match res {
         Ok(val) => val,
         Err(err) => {
-            tracing::warn!(err = %err, "failed to get fresh exit route");
+            tracing::warn!(err = %format_args!("{err:#}"), "failed to get fresh exit route");
             match read_cached_exit_route(ctx, &ctx.init().exit_constraint).await {
                 Ok(Some(cached)) => {
-                    tracing::warn!("returning cached exit route instead");
+                    log_route_ready(ctx, "disk_cache", &cached);
                     cached
                 }
                 Ok(None) => {
@@ -119,7 +256,7 @@ pub async fn get_dialer(
         }
     };
 
-    dialer_from_exit_route(ctx, exit_route)
+    dialer_from_exit_route(ctx, exit_route, preferred_addr)
 }
 
 async fn fetch_exit_route(ctx: &AnyCtx<Config>) -> anyhow::Result<ExitRouteDescriptor> {
@@ -141,29 +278,28 @@ async fn fetch_exit_route(ctx: &AnyCtx<Config>) -> anyhow::Result<ExitRouteDescr
     let metadata = match tokio::time::timeout(METADATA_BUDGET, get_device_metadata(ctx)).await {
         Ok(Ok(metadata)) => {
             tracing::debug!(
+                elapsed_ms = start.elapsed().as_millis(),
                 metadata = debug(&metadata),
-                elapsed = debug(start.elapsed()),
-                "DEVICE METADATA OBTAINED"
+                "device metadata obtained"
             );
             serde_json::to_value(&metadata)?
         }
         Ok(Err(err)) => {
             tracing::warn!(
-                err = debug(err),
+                err = %format_args!("{err:#}"),
                 "could not get device metadata, proceeding with version only"
             );
             version_only()
         }
         Err(_elapsed) => {
             tracing::warn!(
-                budget = debug(METADATA_BUDGET),
+                budget = ?METADATA_BUDGET,
                 "device metadata timed out, proceeding with version only"
             );
             version_only()
         }
     };
 
-    tracing::debug!(token = %conn_token, "CONN TOKEN");
     let broker = broker_client(ctx)?;
     let signed_exit_route = broker
         .get_exit_route(GetExitRouteArgs {
@@ -177,15 +313,17 @@ async fn fetch_exit_route(ctx: &AnyCtx<Config>) -> anyhow::Result<ExitRouteDescr
     let exit_route = verify_exit_route(ctx, signed_exit_route)?;
 
     if let Err(err) = write_cached_exit_route(ctx, &ctx.init().exit_constraint, &exit_route).await {
-        tracing::warn!(err = debug(&err), "could not persist exit route cache");
+        tracing::warn!(err = %format_args!("{err:#}"), "could not persist exit route cache");
     }
 
+    log_route_ready(ctx, "broker", &exit_route);
     Ok(exit_route)
 }
 
 fn dialer_from_exit_route(
     ctx: &AnyCtx<Config>,
     exit_route: ExitRouteDescriptor,
+    preferred_addr: Option<SocketAddr>,
 ) -> anyhow::Result<(VerifyingKey, ExitDescriptor, DynDialer)> {
     let ExitRouteDescriptor {
         exit_pubkey,
@@ -193,17 +331,214 @@ fn dialer_from_exit_route(
         route,
     } = exit_route;
 
-    tracing::debug!(exit = ?exit, "exit route obtained: {}", serde_json::to_string(&route)?);
-
     let combined_routes = combine_exit_route(exit.clone(), route, ctx.init().allow_direct);
-    let bridge_dialer = logged(
-        "overall",
-        route_subtree_json(&combined_routes),
-        route_to_dialer(ctx, &combined_routes),
-    )
-    .dynamic();
+    let bridge_dialer = build_preferring_dialer(ctx, &combined_routes, preferred_addr);
 
     Ok((exit_pubkey, exit, bridge_dialer))
+}
+
+fn build_preferring_dialer(
+    ctx: &AnyCtx<Config>,
+    combined_routes: &RouteDescriptor,
+    preferred_addr: Option<SocketAddr>,
+) -> DynDialer {
+    if let Some(addr) = preferred_addr
+        && !ctx.get(EARLY_DEATHS).is_penalized(addr)
+        && let Some((preferred, fallback)) = split_preferred_route(combined_routes, addr)
+    {
+        tracing::debug!(%addr, "preferring existing bridge route before full race");
+        let preferred_dialer = route_to_dialer(ctx, &preferred);
+        return match fallback {
+            Some(rest) => PreferredDialer {
+                preferred: preferred_dialer,
+                fallback: route_to_dialer(ctx, strip_leading_delay(&rest)),
+                fallback_delay: PREFERRED_FALLBACK_DELAY,
+            }
+            .dynamic(),
+            None => preferred_dialer,
+        };
+    }
+    route_to_dialer(ctx, combined_routes)
+}
+
+fn strip_leading_delay(route: &RouteDescriptor) -> &RouteDescriptor {
+    let mut cur = route;
+    while let RouteDescriptor::Delay { lower, .. } = cur {
+        cur = lower;
+    }
+    cur
+}
+
+/// Extracts the route branch matching `target` (with any outer `Delay` stripped)
+/// along with the remaining route tree excluding that branch.
+fn split_preferred_route(
+    route: &RouteDescriptor,
+    target: SocketAddr,
+) -> Option<(RouteDescriptor, Option<RouteDescriptor>)> {
+    match route {
+        RouteDescriptor::Tcp(addr) => (*addr == target).then(|| (route.clone(), None)),
+        RouteDescriptor::Sosistab3 { cookie, lower } => {
+            let (pref, rest) = split_preferred_route(lower, target)?;
+            Some((
+                RouteDescriptor::Sosistab3 {
+                    cookie: cookie.clone(),
+                    lower: Box::new(pref),
+                },
+                rest.map(|r| RouteDescriptor::Sosistab3 {
+                    cookie: cookie.clone(),
+                    lower: Box::new(r),
+                }),
+            ))
+        }
+        RouteDescriptor::PlainTls { sni_domain, lower } => {
+            let (pref, rest) = split_preferred_route(lower, target)?;
+            Some((
+                RouteDescriptor::PlainTls {
+                    sni_domain: sni_domain.clone(),
+                    lower: Box::new(pref),
+                },
+                rest.map(|r| RouteDescriptor::PlainTls {
+                    sni_domain: sni_domain.clone(),
+                    lower: Box::new(r),
+                }),
+            ))
+        }
+        RouteDescriptor::Timeout {
+            milliseconds,
+            lower,
+        } => {
+            let (pref, rest) = split_preferred_route(lower, target)?;
+            Some((
+                RouteDescriptor::Timeout {
+                    milliseconds: *milliseconds,
+                    lower: Box::new(pref),
+                },
+                rest.map(|r| RouteDescriptor::Timeout {
+                    milliseconds: *milliseconds,
+                    lower: Box::new(r),
+                }),
+            ))
+        }
+        RouteDescriptor::Delay {
+            milliseconds,
+            lower,
+        } => {
+            let (pref, rest) = split_preferred_route(lower, target)?;
+            Some((
+                pref,
+                rest.map(|r| RouteDescriptor::Delay {
+                    milliseconds: *milliseconds,
+                    lower: Box::new(r),
+                }),
+            ))
+        }
+        RouteDescriptor::ConnTest { ping_count, lower } => {
+            let (pref, rest) = split_preferred_route(lower, target)?;
+            Some((
+                RouteDescriptor::ConnTest {
+                    ping_count: *ping_count,
+                    lower: Box::new(pref),
+                },
+                rest.map(|r| RouteDescriptor::ConnTest {
+                    ping_count: *ping_count,
+                    lower: Box::new(r),
+                }),
+            ))
+        }
+        RouteDescriptor::Hex { lower } => {
+            let (pref, rest) = split_preferred_route(lower, target)?;
+            Some((
+                RouteDescriptor::Hex {
+                    lower: Box::new(pref),
+                },
+                rest.map(|r| RouteDescriptor::Hex { lower: Box::new(r) }),
+            ))
+        }
+        RouteDescriptor::Meeklike { key, cfg, lower } => {
+            let (pref, rest) = split_preferred_route(lower, target)?;
+            Some((
+                RouteDescriptor::Meeklike {
+                    key: key.clone(),
+                    cfg: *cfg,
+                    lower: Box::new(pref),
+                },
+                rest.map(|r| RouteDescriptor::Meeklike {
+                    key: key.clone(),
+                    cfg: *cfg,
+                    lower: Box::new(r),
+                }),
+            ))
+        }
+        RouteDescriptor::Race(branches) | RouteDescriptor::Fallback(branches) => {
+            let is_race = matches!(route, RouteDescriptor::Race(_));
+            for (idx, branch) in branches.iter().enumerate() {
+                if let Some((pref, rest_branch)) = split_preferred_route(branch, target) {
+                    let mut remaining = Vec::with_capacity(branches.len());
+                    for (i, other) in branches.iter().enumerate() {
+                        if i == idx {
+                            if let Some(r) = rest_branch.clone() {
+                                remaining.push(r);
+                            }
+                        } else {
+                            remaining.push(other.clone());
+                        }
+                    }
+                    let rest = match remaining.len() {
+                        0 => None,
+                        1 => remaining.pop(),
+                        _ if is_race => Some(RouteDescriptor::Race(remaining)),
+                        _ => Some(RouteDescriptor::Fallback(remaining)),
+                    };
+                    return Some((pref, rest));
+                }
+            }
+            None
+        }
+        RouteDescriptor::Other(_) => None,
+    }
+}
+
+struct PreferredDialer {
+    preferred: DynDialer,
+    fallback: DynDialer,
+    fallback_delay: Duration,
+}
+
+#[async_trait]
+impl Dialer for PreferredDialer {
+    type P = Box<dyn Pipe>;
+
+    async fn dial(&self) -> std::io::Result<Self::P> {
+        let pref_fut = self.preferred.dial();
+        tokio::pin!(pref_fut);
+
+        tokio::select! {
+            res = &mut pref_fut => match res {
+                Ok(pipe) => return Ok(pipe),
+                Err(err) => {
+                    tracing::debug!(err = %err, "preferred route failed immediately, falling back to full race");
+                    return self.fallback.dial().await;
+                }
+            },
+            _ = tokio::time::sleep(self.fallback_delay) => {
+                tracing::debug!(delay = ?self.fallback_delay, "preferred route slow, racing fallback");
+            }
+        }
+
+        let fb_fut = self.fallback.dial();
+        tokio::pin!(fb_fut);
+
+        tokio::select! {
+            res = &mut pref_fut => match res {
+                Ok(pipe) => Ok(pipe),
+                Err(_) => fb_fut.await,
+            },
+            res = &mut fb_fut => match res {
+                Ok(pipe) => Ok(pipe),
+                Err(_) => pref_fut.await,
+            },
+        }
+    }
 }
 
 fn verify_exit_route(
@@ -244,10 +579,16 @@ fn combine_exit_route(
 }
 
 fn route_to_dialer(ctx: &AnyCtx<Config>, route: &RouteDescriptor) -> DynDialer {
-    // Each race or fallback child is built as a separate branch. Place the delay
-    // outside the endpoint's own handshake and timeout.
+    // Each race or fallback child is built as a separate branch. Place the
+    // early-death delay outside the endpoint's own handshake and timeout, and
+    // log once per leaf branch (win or deepest failing stage).
     let mut endpoint = None;
     let dialer = build_dialer(ctx, route, &mut endpoint);
+    let dialer = if endpoint.is_some() {
+        logged_branch(format_route_branch(route), dialer).dynamic()
+    } else {
+        dialer
+    };
     match endpoint.and_then(|addr| ctx.get(EARLY_DEATHS).delay(addr)) {
         Some(delay) => dialer.delay(delay).dynamic(),
         None => dialer,
@@ -265,18 +606,12 @@ fn build_dialer(
         RouteDescriptor::Tcp(addr) => {
             let addr = *addr;
             *endpoint = Some(addr);
-            logged(
-                "tcp",
-                route_subtree_json(route),
-                BoundTcpDialer { dest_addr: addr },
-            )
-            .dynamic()
+            tagged_stage("tcp", BoundTcpDialer { dest_addr: addr }).dynamic()
         }
         RouteDescriptor::Sosistab3 { cookie, lower } => {
             let inner = build_dialer(ctx, lower, endpoint);
-            logged(
+            tagged_stage(
                 "sosistab3",
-                route_subtree_json(route),
                 SosistabDialer {
                     inner,
                     cookie: Cookie::new(cookie),
@@ -308,9 +643,8 @@ fn build_dialer(
             .dynamic(),
         RouteDescriptor::ConnTest { ping_count, lower } => {
             let lower = build_dialer(ctx, lower, endpoint);
-            logged(
+            tagged_stage(
                 "conntest",
-                route_subtree_json(route),
                 ConnTestDialer {
                     inner: lower,
                     ping_count: *ping_count as _,
@@ -320,7 +654,7 @@ fn build_dialer(
         }
         RouteDescriptor::Hex { lower } => {
             let lower = build_dialer(ctx, lower, endpoint);
-            logged("hex", route_subtree_json(route), HexDialer { inner: lower }).dynamic()
+            tagged_stage("hex", HexDialer { inner: lower }).dynamic()
         }
         RouteDescriptor::Other(_) => FailingDialer.dynamic(),
         RouteDescriptor::PlainTls { sni_domain, lower } => {
@@ -335,9 +669,8 @@ fn build_dialer(
             let connector = tokio_native_tls::TlsConnector::from(
                 builder.build().expect("could not build TLS connector"),
             );
-            logged(
+            tagged_stage(
                 "tls",
-                route_subtree_json(route),
                 TlsDialer::new(
                     lower,
                     connector,
@@ -350,9 +683,8 @@ fn build_dialer(
         }
         RouteDescriptor::Meeklike { key, cfg, lower } => {
             let lower = build_dialer(ctx, lower, endpoint);
-            logged(
+            tagged_stage(
                 "meeklike",
-                route_subtree_json(route),
                 MeeklikeDialer {
                     inner: lower.into(),
                     cfg: *cfg,
@@ -454,9 +786,13 @@ mod tests {
         let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bad_addr = bad.local_addr().unwrap();
         let good_addr = good.local_addr().unwrap();
-        for _ in 0..3 {
-            ctx.get(EARLY_DEATHS)
-                .record(bad_addr, Duration::from_secs(1));
+        let t0 = Instant::now();
+        for i in 0..3 {
+            ctx.get(EARLY_DEATHS).record_at(
+                bad_addr,
+                Duration::from_secs(1),
+                t0 + Duration::from_secs(20 * i),
+            );
         }
 
         // The TCP timeout starts after the penalty, so the branch still works alone.
@@ -562,5 +898,79 @@ mod tests {
             let (_, exit, _) = get_dialer(&ctx).await.unwrap();
             assert_eq!(exit.expiry, expiry);
         }
+    }
+
+    #[tokio::test]
+    async fn preferred_dialer_skips_fallback_when_preferred_succeeds() {
+        let preferred = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pref_addr = preferred.local_addr().unwrap();
+        let fb_addr = fallback.local_addr().unwrap();
+
+        let route = RouteDescriptor::Race(vec![
+            RouteDescriptor::Tcp(fb_addr),
+            RouteDescriptor::Delay {
+                milliseconds: 500,
+                lower: Box::new(RouteDescriptor::Tcp(pref_addr)),
+            },
+        ]);
+
+        let ctx = AnyCtx::new(test_config());
+        let dialer = build_preferring_dialer(&ctx, &route, Some(pref_addr));
+        let pipe = dialer.dial().await.unwrap();
+        assert_eq!(pipe.remote_addr().unwrap().parse(), Ok(pref_addr));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), fallback.accept())
+                .await
+                .is_err(),
+            "fallback bridge should not be contacted when preferred bridge succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_dialer_falls_back_immediately_on_fast_failure() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let fallback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fallback.local_addr().unwrap();
+
+        let route = RouteDescriptor::Race(vec![
+            RouteDescriptor::Tcp(closed_addr),
+            RouteDescriptor::Tcp(fb_addr),
+        ]);
+
+        let ctx = AnyCtx::new(test_config());
+        let dialer = build_preferring_dialer(&ctx, &route, Some(closed_addr));
+        let started = Instant::now();
+        let pipe = dialer.dial().await.unwrap();
+        assert_eq!(pipe.remote_addr().unwrap().parse(), Ok(fb_addr));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "fast failure should fall back without waiting for PREFERRED_FALLBACK_DELAY"
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_dialer_races_fallback_when_preferred_is_slow() {
+        let fallback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fallback.local_addr().unwrap();
+        let slow_preferred = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pref_addr = slow_preferred.local_addr().unwrap();
+
+        let dialer = PreferredDialer {
+            preferred: BoundTcpDialer {
+                dest_addr: pref_addr,
+            }
+            .delay(Duration::from_secs(5))
+            .dynamic(),
+            fallback: BoundTcpDialer { dest_addr: fb_addr }.dynamic(),
+            fallback_delay: Duration::from_millis(50),
+        };
+        let started = Instant::now();
+        let pipe = dialer.dial().await.unwrap();
+        assert_eq!(pipe.remote_addr().unwrap().parse(), Ok(fb_addr));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

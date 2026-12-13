@@ -14,7 +14,6 @@ use listen::listen_main;
 use once_cell::sync::{Lazy, OnceCell};
 use rand::Rng;
 use serde::Deserialize;
-use serde_with::{DisplayFromStr, serde_as};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -43,7 +42,6 @@ use geph5_broker_protocol::{AccountLevel, ExitCategory, ExitMetadata};
 static CONFIG_FILE: OnceCell<ConfigFile> = OnceCell::new();
 
 /// This struct defines the structure of our configuration file
-#[serde_as]
 #[derive(Deserialize)]
 struct ConfigFile {
     signing_secret: PathBuf,
@@ -82,7 +80,6 @@ struct ConfigFile {
     #[serde(default = "default_free_tcp_port_whitelist")]
     free_tcp_port_whitelist: Vec<u16>,
 
-    #[serde_as(as = "DisplayFromStr")]
     #[serde(default)]
     ipv6_subnet: Ipv6Net,
 
@@ -287,7 +284,7 @@ fn main() -> anyhow::Result<()> {
     std::thread::spawn(update_load_loop);
     tracing::info!("**** START GEPH EXIT ****");
     let args = CliArgs::parse();
-    let config: ConfigFile = serde_yaml::from_slice(&std::fs::read(args.config)?)?;
+    let config: ConfigFile = serde_saphyr::from_slice(&std::fs::read(args.config)?)?;
     config.dns_udp_server()?;
 
     CONFIG_FILE.set(config).ok().unwrap();
@@ -305,7 +302,7 @@ mod tests {
     fn udp_dns_is_opt_in_and_requires_a_server() {
         let base = "signing_secret: /tmp/test\nc2e_listen: 0.0.0.0:9002\nb2e_listen: 0.0.0.0:9003\ncountry: JP\ncity: Tokyo\n";
         let parse =
-            |extra: &str| serde_yaml::from_str::<ConfigFile>(&format!("{base}{extra}")).unwrap();
+            |extra: &str| serde_saphyr::from_str::<ConfigFile>(&format!("{base}{extra}")).unwrap();
         assert_eq!(parse("").dns_udp_server().unwrap(), None);
         assert_eq!(
             parse("udp_dns_server: 1.1.1.1:53\n")
@@ -338,7 +335,7 @@ country: US
 city: NYC
 "#
         );
-        serde_yaml::from_str::<ConfigFile>(&yaml).unwrap().ip_addr
+        serde_saphyr::from_str::<ConfigFile>(&yaml).unwrap().ip_addr
     }
 
     #[test]

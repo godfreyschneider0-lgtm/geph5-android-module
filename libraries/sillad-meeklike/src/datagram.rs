@@ -8,7 +8,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use dashmap::DashMap;
 use geph5_rt::{Task, TimeoutExt, spawn};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use rand::Rng;
@@ -19,6 +19,17 @@ use crate::{
     MeeklikeConfig,
     crypto::{Datagram, PresharedSecret},
 };
+
+// One HTTP body carries a single encrypted datagram, optionally base64 encoded.
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+
+async fn read_datagram_body(body: Incoming) -> anyhow::Result<Bytes> {
+    Limited::new(body, MAX_HTTP_BODY)
+        .collect()
+        .await
+        .map(|body| body.to_bytes())
+        .map_err(anyhow::Error::from_boxed)
+}
 
 /// An unreliable datagram connection.
 pub struct DgConnection {
@@ -143,7 +154,7 @@ async fn dg_client_backhaul<D: Dialer>(
                 .body(http_body_util::Full::new(Bytes::from(to_send)))
                 .unwrap();
             let resp = sender.send_request(req).await?;
-            let bytes = resp.into_body().collect().await?.to_bytes();
+            let bytes = read_datagram_body(resp.into_body()).await?;
             let bytes = if cfg.base64 {
                 Bytes::from(BASE64_STANDARD.decode(bytes)?)
             } else {
@@ -242,12 +253,7 @@ async fn handle_req(
             .body(http_body_util::Full::new(Bytes::new()))
             .unwrap());
     }
-    let body = req
-        .into_body()
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
-        .unwrap_or_else(|_| Bytes::new());
+    let body = read_datagram_body(req.into_body()).await?;
     let body = if cfg.base64 {
         Bytes::from(BASE64_STANDARD.decode(&body)?)
     } else {

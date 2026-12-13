@@ -1,605 +1,301 @@
-use anyctx::AnyCtx;
-use anyhow::Context;
-use bytes::Bytes;
-use clone_macro::clone;
-use ed25519_dalek::VerifyingKey;
-use futures_concurrency::future::Race as _;
-use geph5_misc_rpc::{
-    client_control::ConnectedInfo,
-    exit::{ClientCryptHello, ClientExitCryptPipe, ClientHello, ExitHello, ExitHelloInner},
-    read_prepend_length,
-    tunnel_command::{RichTunnelCommand, RichTunnelResponse, TunnelCommand},
-    write_prepend_length,
-};
+mod handshake;
+mod pool;
+mod tunnel;
 
-use geph5_rt::TimeoutExt;
-use picomux::{LivenessConfig, PicoMux};
+#[cfg(test)]
+mod tests;
+
+use anyctx::AnyCtx;
+use futures_concurrency::future::Race as _;
 use rand::Rng;
-use sillad::{EitherPipe, Pipe, dialer::Dialer as _};
-use slab::Slab;
 use std::{
     convert::Infallible,
-    net::{IpAddr, SocketAddr},
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
+    net::SocketAddr,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
-
-use stdcode::StdcodeSerializeExt;
 
 use crate::{
-    auth::{IS_PLUS, get_connect_token},
-    bw_accounting::{
-        BwAccountingHandle, BwAccountingLoop, bw_accounting_client_loop, bw_accounting_pair,
-        notify_bw_accounting,
-    },
-    china::is_chinese_host,
-    client::CtxField,
-    control_prot::CURRENT_CONNECTED_INFOS,
-    early_death::EARLY_DEATHS,
-    get_dialer::get_dialer,
-    spoof_dns::fake_dns_backtranslate,
-    stats::{stat_incr_num, stat_set_num},
-    traffcount::TRAFF_COUNT,
+    Config, auth::IS_PLUS, bw_accounting::bw_accounting_client_loop, get_dialer::get_dialer,
 };
 
-use super::Config;
+use self::{
+    handshake::{dial_backoff, dial_timeout, establish_session},
+    pool::{
+        ActiveEntry, IDLE_THRESHOLD_SECS, POOL, PoolLimits, ROTATION_INTERVAL_SECS,
+        ROTATION_RETRY_SECS, SCALE_UP_STAGGER_SECS, Session, rand_duration_secs,
+        record_session_health,
+    },
+};
 
-const TARGET_SESSION_COUNT: usize = 1;
-
-struct ConnectedSession {
-    worker_id: usize,
-    exit: String,
-    bridge: String,
-    mux: Arc<PicoMux>,
-    accounting: BwAccountingHandle,
-    pending_opens: AtomicUsize,
-}
-
-static CURRENT_SESSIONS: CtxField<parking_lot::Mutex<Slab<Arc<ConnectedSession>>>> =
-    |_| parking_lot::Mutex::new(Slab::new());
-
-static NEXT_SESSION_PICK: CtxField<AtomicUsize> = |_| AtomicUsize::new(0);
-
-fn bridge_addr_for_session(
-    remote_addr: Option<SocketAddr>,
-    exit: &geph5_broker_protocol::ExitDescriptor,
-) -> Option<SocketAddr> {
-    remote_addr.filter(|remote_addr| remote_addr.ip() != exit.c2e_listen.ip())
-}
-
-fn exit_log_label(exit: &geph5_broker_protocol::ExitDescriptor) -> String {
-    let exit_ip = exit.b2e_listen.ip();
-    if exit.city.is_empty() {
-        exit_ip.to_string()
-    } else {
-        format!("{}/{exit_ip}", exit.city)
-    }
-}
-
-pub async fn open_conn(
-    ctx: &AnyCtx<Config>,
-    protocol: &str,
-    dest_addr: &str,
-) -> anyhow::Result<Box<dyn sillad::Pipe>> {
-    let dest_addr = if let Ok(sock_addr) = SocketAddr::from_str(dest_addr) {
-        if let IpAddr::V4(v4) = sock_addr.ip() {
-            if let Some(orig) = fake_dns_backtranslate(ctx, v4) {
-                format!("{orig}:{}", sock_addr.port())
-            } else {
-                dest_addr.to_string()
-            }
-        } else {
-            dest_addr.to_string()
-        }
-    } else {
-        dest_addr.to_string()
-    };
-
-    // Whitelisted (China/LAN) passthrough bypasses the tunnel with a direct
-    // connection. It is only valid for TCP: `connect_addrs` opens a TCP socket,
-    // so routing a UDP flow here would frame datagrams into a byte stream the
-    // peer never understands. UDP to a whitelisted host falls through to the
-    // tunnel instead.
-    if protocol == "tcp"
-        && let Some((dest_host, dest_port)) = dest_addr.rsplit_once(":")
-        && whitelist_host(ctx, dest_host)
-    {
-        let addrs: Vec<SocketAddr> = if let Ok(port) = dest_port.parse::<u16>()
-            && needs_direct_china_resolution(ctx, dest_host)
-        {
-            crate::china::resolve_via_alidns(dest_host, port).await?
-        } else {
-            tokio::net::lookup_host(&dest_addr).await?.collect()
-        };
-        tracing::debug!(
-            dest_addr = debug(dest_addr),
-            "passing through whitelisted address"
-        );
-        return Ok(Box::new(crate::bound_dialer::connect_addrs(&addrs).await?));
-    }
-
-    let cmd = RichTunnelCommand {
-        protocol: protocol.to_string(),
-        host: dest_addr.to_string(),
-    };
-
-    let session = wait_for_session(ctx).await;
-    match open_tunnel_on_session(ctx, &session, cmd.clone()).await {
-        Ok(conn) => {
-            let mut conn = conn;
-            let ctx = ctx.clone();
-            let accounting = session.accounting.clone();
-            conn.set_on_read(clone!([ctx, accounting], move |n| {
-                notify_bw_accounting(&ctx, &accounting, n);
-                stat_incr_num(&ctx, "total_rx_bytes", n as _);
-                ctx.get(TRAFF_COUNT).write().unwrap().incr(n as _);
-            }));
-            conn.set_on_write(clone!([ctx, accounting], move |n| {
-                notify_bw_accounting(&ctx, &accounting, n);
-                stat_incr_num(&ctx, "total_tx_bytes", n as _);
-                ctx.get(TRAFF_COUNT).write().unwrap().incr(n as _);
-            }));
-            Ok(Box::new(conn))
-        }
-        Err(err) => {
-            tracing::warn!(err = debug(&err), "opening something on the session failed");
-            Err(err)
-        }
-    }
-}
-
-async fn wait_for_session(ctx: &AnyCtx<Config>) -> Arc<ConnectedSession> {
-    loop {
-        if let Some(session) = select_session(ctx) {
-            return session;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-fn select_session(ctx: &AnyCtx<Config>) -> Option<Arc<ConnectedSession>> {
-    let mut sessions = ctx
-        .get(CURRENT_SESSIONS)
-        .lock()
-        .iter()
-        .filter(|(_, session)| session.mux.is_alive())
-        .map(|(_, session)| session.clone())
-        .collect::<Vec<_>>();
-    if sessions.is_empty() {
-        return None;
-    }
-
-    let offset = ctx.get(NEXT_SESSION_PICK).fetch_add(1, Ordering::Relaxed) % sessions.len();
-    sessions.rotate_left(offset);
-    sessions.into_iter().min_by_key(|session| {
-        session
-            .pending_opens
-            .load(std::sync::atomic::Ordering::Relaxed)
-    })
-}
-
-#[tracing::instrument(
-    skip(ctx, session, cmd),
-    fields(
-        worker_id = session.worker_id,
-        exit = %session.exit,
-        bridge = %session.bridge,
-        protocol = %cmd.protocol,
-        host = %cmd.host,
-    )
-)]
-async fn open_tunnel_on_session(
-    ctx: &AnyCtx<Config>,
-    session: &Arc<ConnectedSession>,
-    cmd: RichTunnelCommand,
-) -> anyhow::Result<picomux::Stream> {
-    session.pending_opens.fetch_add(1, Ordering::Relaxed);
-    scopeguard::defer!({
-        session.pending_opens.fetch_sub(1, Ordering::Relaxed);
-    });
-
-    if let Some(latency) = session.mux.last_latency() {
-        stat_set_num(ctx, "ping", latency.as_secs_f64());
-    }
-
-    let cmd_str = TunnelCommand::Rich(cmd).to_string();
-    let start = Instant::now();
-    tracing::debug!("opening tunnel...");
-    let mut stream = session
-        .mux
-        .open(cmd_str.as_bytes())
-        .await
-        .context("could not open stream on session")?;
-
-    let open_response = geph5_misc_rpc::read_prepend_length(&mut stream)
-        .timeout(Duration::from_secs(10))
-        .await
-        .context("timeout waiting for tunnel open response")?
-        .context("could not read tunnel open response")?;
-
-    let resp: RichTunnelResponse =
-        serde_json::from_slice(&open_response).context("could not parse tunnel open response")?;
-    let open_ms = match resp {
-        RichTunnelResponse::Success { open_ms, .. } => open_ms,
-        RichTunnelResponse::Fail(error) => {
-            return Err(anyhow::anyhow!("exit failed to open tunnel: {error}"));
-        }
-    };
-    tracing::debug!(
-        total_latency = start.elapsed().as_millis(),
-        remote_latency = open_ms,
-        "tunnel open"
-    );
-    stat_set_num(ctx, "ping", start.elapsed().as_secs_f64());
-    Ok(stream)
-}
+pub(crate) use self::pool::{connected_infos, has_connected_sessions};
+pub use self::tunnel::open_conn;
 
 #[tracing::instrument(skip_all)]
 pub async fn run_session(ctx: AnyCtx<Config>) -> Infallible {
-    tracing::info!("(re)starting main logic");
-    let start = Instant::now();
+    let limits = PoolLimits::for_config(ctx.init());
+    tracing::info!(
+        target_active = limits.target_active,
+        max_total = limits.max_total,
+        allow_rotation = limits.allow_rotation,
+        "(re)starting session manager"
+    );
 
-    tracing::debug!(elapsed = debug(start.elapsed()), "raw dialer constructed");
+    // Cancelling `run_session` drops all active entries and their driver tasks.
+    let _clear_on_drop = scopeguard::guard(ctx.clone(), |ctx| {
+        ctx.get(POOL).clear_active();
+    });
 
-    let _refresh = {
-        let ctx = ctx.clone();
-        geph5_rt::spawn(async move {
-            loop {
-                let sleep_secs = rand::rng().random_range(300..3600);
-                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
-                let _ = get_dialer(&ctx).await;
-            }
-        })
+    let refresh_loop = async {
+        loop {
+            let sleep_secs = rand::rng().random_range(1200..3600);
+            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+            let _ = get_dialer(&ctx).await;
+        }
     };
 
-    for worker_id in 0..TARGET_SESSION_COUNT {
-        let ctx = ctx.clone();
-        geph5_rt::spawn(session_worker(ctx, worker_id)).detach();
-    }
-    std::future::pending().await
-}
-
-#[tracing::instrument(skip(ctx))]
-async fn session_worker(ctx: AnyCtx<Config>, worker_id: usize) -> Infallible {
-    let mut failures = 0.0f64;
-    if worker_id > 0 {
-        let jitter = rand::rng().random_range(0.0..120.0);
-        tokio::time::sleep(Duration::from_secs_f64(jitter)).await;
-    }
-
-    loop {
-        let wait_time = Duration::from_secs_f64(
-            (rand::rng().random_range(0.0..0.1) * failures.exp2()).min(120.0),
-        );
-        let timeout_time = Duration::from_secs_f64(
-            (rand::rng().random_range(30.0..60.0) * failures.exp2()).min(120.0),
-        );
-        if let Err(err) = run_session_once(&ctx, worker_id, timeout_time, &mut failures).await {
-            failures += 1.0;
-            tracing::warn!(
-                err = debug(&err),
-                worker_id,
-                wait_time = debug(wait_time),
-                "individual client session failed..."
-            );
-            tokio::time::sleep(wait_time).await;
-            tracing::warn!(worker_id, wait_time = debug(wait_time), "retrying now!");
-        } else {
-            failures = 0.0;
-        }
-    }
-}
-
-/// Whether a whitelisted host must be resolved via AliDNS instead of the system
-/// resolver. Only Chinese *domains* (the LAN arm of `whitelist_host` only ever
-/// matches IP literals, which need no resolution), and only in full-tunnel VPN
-/// mode with `spoof_dns` on — where the system resolver's sole reachable
-/// upstream is our own fake-DNS responder, so `lookup_host` would return a
-/// fake-pool address and the direct dial would blackhole.
-fn needs_direct_china_resolution(ctx: &AnyCtx<Config>, host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    ctx.init().spoof_dns && crate::bound_dialer::binding_active() && IpAddr::from_str(bare).is_err()
-}
-
-fn whitelist_host(ctx: &AnyCtx<Config>, host: &str) -> bool {
-    if host.is_empty() {
-        return false;
-    }
-    // Callers pass IPv6 literals bracketed (e.g. "[fd00::5]"); strip the
-    // brackets so `IpAddr::from_str` below can parse them. Without this the
-    // allow_lan IPv6 arms were unreachable and IPv6 LAN traffic was tunneled.
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if ctx.init().passthrough_china && is_chinese_host(host) {
-        return true;
-    }
-    // Let local/LAN addresses bypass the tunnel and connect directly, unless the
-    // user opted into a strict full tunnel.
-    if ctx.init().allow_lan
-        && let Ok(ip) = IpAddr::from_str(host)
-    {
-        return match ip {
-            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-            // IPv6 private ranges: loopback (::1), unique-local (fc00::/7),
-            // link-local (fe80::/10).
-            IpAddr::V6(v6) => {
-                v6.is_loopback() || is_unique_local(v6) || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
-    }
-    false
-}
-
-/// IPv6 unique-local address (fc00::/7). `Ipv6Addr::is_unique_local` is unstable,
-/// so check the prefix directly.
-fn is_unique_local(addr: std::net::Ipv6Addr) -> bool {
-    (addr.segments()[0] & 0xfe00) == 0xfc00
-}
-
-async fn run_session_once(
-    ctx: &AnyCtx<Config>,
-    worker_id: usize,
-    timeout_time: Duration,
-    failures: &mut f64,
-) -> anyhow::Result<()> {
-    let (authed_pipe, exit, addr, connected_at) = async {
-        let (pubkey, exit, raw_dialer) = get_dialer(ctx).await?;
-        let start = Instant::now();
-        let raw_pipe = raw_dialer.dial().await.context("could not dial")?;
-        let connected_at = Instant::now();
-        let addr: SocketAddr = raw_pipe
-            .remote_addr()
-            .context("dialed pipe has no remote address")?
-            .parse()
-            .context("invalid remote socket address")?;
-        tracing::debug!(
-            elapsed = debug(start.elapsed()),
-            protocol = raw_pipe.protocol(),
-            "dial completed"
-        );
-
-        let credentials = session_credentials(ctx).await?;
-        let authed_pipe = client_auth(credentials, raw_pipe, pubkey)
-            .await
-            .inspect_err(|err| {
-                if err.downcast_ref::<std::io::Error>().is_some() {
-                    ctx.get(EARLY_DEATHS).record(addr, connected_at.elapsed());
-                }
-            })
-            .context("could not client auth")?;
-
-        tracing::debug!(
-            elapsed = debug(start.elapsed()),
-            "authentication done, starting mux system"
-        );
-        anyhow::Ok((authed_pipe, exit, addr, connected_at))
-    }
-    .timeout(timeout_time)
-    .await
-    .context("overall dial/mux/auth timeout")??;
-
-    let connected_info = ConnectedInfo {
-        protocol: authed_pipe.protocol().to_string(),
-        exit: exit.clone(),
-        bridge: bridge_addr_for_session(Some(addr), &exit),
-    };
-    let mux = start_mux(authed_pipe);
-    let (accounting, accounting_loop) = bw_accounting_pair();
-    let session = Arc::new(ConnectedSession {
-        worker_id,
-        exit: exit_log_label(&exit),
-        bridge: addr.to_string(),
-        mux: mux.clone(),
-        accounting,
-        pending_opens: AtomicUsize::new(0),
-    });
-    *failures = 0.0;
-
-    // we first register the session metadata
-    let record_death = || ctx.get(EARLY_DEATHS).record(addr, connected_at.elapsed());
-    mux.open(&serde_json::to_vec(&ctx.init().sess_metadata)?)
-        .await
-        .inspect_err(|_| record_death())?;
-    let connected_info_idx = ctx
-        .get(CURRENT_CONNECTED_INFOS)
-        .lock()
-        .insert(connected_info);
-    let session_idx = ctx.get(CURRENT_SESSIONS).lock().insert(session.clone());
-    scopeguard::defer!({
-        ctx.get(CURRENT_CONNECTED_INFOS)
-            .lock()
-            .remove(connected_info_idx);
-        ctx.get(CURRENT_SESSIONS).lock().remove(session_idx);
-    });
-    proxy_loop(ctx.clone(), session, accounting_loop)
-        .await
-        .inspect_err(|_| {
-            if !mux.is_alive() {
-                record_death();
-            }
-        })
-        .context(format!("inner connection to {addr} failed"))
-}
-
-fn start_mux(authed_pipe: impl Pipe) -> Arc<PicoMux> {
-    let (read, write) = tokio::io::split(authed_pipe);
-    let mut mux = PicoMux::new(read, write);
-    mux.set_liveness(LivenessConfig {
-        ping_interval: Duration::from_secs(rand::rng().random_range(120..=180)),
-        timeout: Duration::from_secs(30),
-    });
-    mux.set_debloat(true);
-    Arc::new(mux)
-}
-
-#[tracing::instrument(skip_all)]
-async fn proxy_loop(
-    ctx: AnyCtx<Config>,
-    session: Arc<ConnectedSession>,
-    accounting_loop: BwAccountingLoop,
-) -> anyhow::Result<()> {
-    (session.mux.wait_until_dead(), async {
-        if ctx.get(IS_PLUS).load(Ordering::SeqCst) {
-            bw_accounting_client_loop(
-                ctx.clone(),
-                session.mux.open(b"!bw-accounting-2").await?,
-                accounting_loop,
-            )
-            .await
-        } else {
-            std::future::pending().await
-        }
-    })
+    (
+        bootstrap_loop(ctx.clone()),
+        rotation_loop(ctx.clone(), limits),
+        scale_up_loop(ctx.clone(), limits),
+        scale_down_loop(ctx.clone()),
+        refresh_loop,
+    )
         .race()
         .await
 }
 
-async fn session_credentials(ctx: &AnyCtx<Config>) -> anyhow::Result<Bytes> {
-    Ok(if ctx.init().broker.is_none() {
-        Bytes::new()
-    } else {
-        let (level, token, sig) = get_connect_token(ctx)
+async fn bootstrap_loop(ctx: AnyCtx<Config>) -> Infallible {
+    let pool = ctx.get(POOL);
+    loop {
+        pool.notify
+            .wait_until(|| (pool.active_count() == 0).then_some(()))
+            .await;
+        let mut failures = 0.0f64;
+        while pool.active_count() == 0 {
+            match establish_and_activate(&ctx, None, dial_timeout(failures), "bootstrap", true).await
+            {
+                Ok(_) => break,
+                Err(err) => {
+                    let wait = dial_backoff(failures);
+                    failures += 1.0;
+                    tracing::warn!(
+                        wait_ms = wait.as_millis(),
+                        err = %format_args!("{err:#}"),
+                        "bootstrap session failed"
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+}
+
+async fn rotation_loop(ctx: AnyCtx<Config>, limits: PoolLimits) -> Infallible {
+    if !limits.allow_rotation {
+        std::future::pending::<()>().await;
+    }
+    let pool = ctx.get(POOL);
+    let mut failures = 0.0f64;
+    let mut next_wait = rand_duration_secs(ROTATION_INTERVAL_SECS);
+    loop {
+        tokio::time::sleep(next_wait).await;
+        pool.notify
+            .wait_until(|| (pool.active_count() > 0).then_some(()))
+            .await;
+        if pool.total_live() >= limits.max_total {
+            let (active, total, active_streams) = pool.counts();
+            tracing::debug!(
+                total, max_total = limits.max_total, active,
+                draining = total.saturating_sub(active), active_streams,
+                "skipping rotation while draining sessions remain at cap"
+            );
+            next_wait = rand_duration_secs(ROTATION_INTERVAL_SECS);
+            continue;
+        }
+        match establish_and_activate(&ctx, None, dial_timeout(failures), "rotation", false).await {
+            Ok(new_id) => {
+                failures = 0.0;
+                if let Some((retired_id, streams)) = pool.retire_for_rotation(new_id) {
+                    let (active, total, active_streams) = pool.counts();
+                    tracing::info!(
+                        session_id = retired_id, replaced_by = new_id, reason = "rotation",
+                        streams, active, draining = total.saturating_sub(active), active_streams,
+                        "session retired to draining"
+                    );
+                }
+                next_wait = rand_duration_secs(ROTATION_INTERVAL_SECS);
+            }
+            Err(err) => {
+                failures += 1.0;
+                tracing::warn!(
+                    err = %format_args!("{err:#}"),
+                    "rotation dial failed, keeping existing sessions"
+                );
+                next_wait = rand_duration_secs(ROTATION_RETRY_SECS);
+            }
+        }
+    }
+}
+
+async fn scale_up_loop(ctx: AnyCtx<Config>, limits: PoolLimits) -> Infallible {
+    if limits.target_active <= 1 {
+        std::future::pending::<()>().await;
+    }
+    let pool = ctx.get(POOL);
+    let mut failures = 0.0f64;
+    loop {
+        pool.notify
+            .wait_until(|| pool.scale_up_target(limits))
+            .await;
+        tokio::time::sleep(rand_duration_secs(SCALE_UP_STAGGER_SECS)).await;
+        let Some(preferred) = pool.scale_up_target(limits) else {
+            continue;
+        };
+        match establish_and_activate(&ctx, preferred, dial_timeout(failures), "scale_up", true)
             .await
-            .context("cannot get connect token")?;
-        tracing::info!(level = debug(level), "authentication with a connect token");
-        (level, token, sig).stdcode().into()
-    })
-}
-
-#[tracing::instrument(skip_all, fields(pubkey = hex::encode(pubkey.as_bytes())))]
-async fn client_auth(
-    credentials: Bytes,
-    mut pipe: impl Pipe,
-    pubkey: VerifyingKey,
-) -> anyhow::Result<impl Pipe> {
-    let server = pipe.remote_addr().unwrap_or("").to_string();
-
-    match pipe.shared_secret().map(|s| s.to_owned()) {
-        Some(ss) => {
-            tracing::debug!(server, "using shared secret for authentication");
-            let challenge = rand::random();
-            let client_hello = ClientHello {
-                credentials,
-                crypt_hello: ClientCryptHello::SharedSecretChallenge(challenge),
-            };
-            write_prepend_length(&client_hello.stdcode(), &mut pipe).await?;
-
-            let mac = blake3::keyed_hash(&challenge, &ss);
-            let exit_response: ExitHello =
-                stdcode::deserialize(&read_prepend_length(&mut pipe).await?)
-                    .context("cannot deserialize exit hello")?;
-            match exit_response.inner {
-                ExitHelloInner::SharedSecretResponse(response_mac) => {
-                    if mac == response_mac {
-                        tracing::debug!(server, "authentication successful with shared secret");
-                        Ok(EitherPipe::Left(pipe))
-                    } else {
-                        anyhow::bail!("authentication failed with shared secret");
-                    }
-                }
-                _ => anyhow::bail!("unexpected response from server"),
-            }
-        }
-        None => {
-            tracing::debug!(server, "requiring full authentication");
-            let my_esk = x25519_dalek::EphemeralSecret::random_from_rng(rand_core::OsRng);
-            let client_hello = ClientHello {
-                credentials,
-                crypt_hello: ClientCryptHello::X25519((&my_esk).into()),
-            };
-            write_prepend_length(&client_hello.stdcode(), &mut pipe).await?;
-            tracing::trace!(server, "wrote client hello");
-            let exit_hello: ExitHello =
-                stdcode::deserialize(&read_prepend_length(&mut pipe).await?)
-                    .context("could not deserialize exit hello")?;
-            tracing::trace!(server, "received exit hello");
-            // verify the exit hello
-            let signed_value = (&client_hello, &exit_hello.inner).stdcode();
-            pubkey
-                .verify_strict(&signed_value, &exit_hello.signature)
-                .context("exit hello failed validation")?;
-            match exit_hello.inner {
-                ExitHelloInner::Reject(reason) => {
-                    anyhow::bail!("exit rejected our authentication attempt: {reason}")
-                }
-                ExitHelloInner::SharedSecretResponse(_) => {
-                    anyhow::bail!(
-                        "exit sent a shared-secret response to our full authentication request"
-                    )
-                }
-                ExitHelloInner::X25519(their_epk) => {
-                    let shared_secret = my_esk.diffie_hellman(&their_epk);
-                    let read_key = blake3::derive_key("e2c", shared_secret.as_bytes());
-                    let write_key = blake3::derive_key("c2e", shared_secret.as_bytes());
-                    Ok(EitherPipe::Right(ClientExitCryptPipe::new(
-                        pipe, read_key, write_key,
-                    )))
-                }
+        {
+            Ok(_) => failures = 0.0,
+            Err(err) => {
+                let backoff = dial_backoff(failures);
+                failures += 1.0;
+                tracing::warn!(
+                    backoff_ms = backoff.as_millis(),
+                    err = %format_args!("{err:#}"),
+                    "scale-up session failed"
+                );
+                tokio::time::sleep(backoff).await;
             }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{bridge_addr_for_session, exit_log_label};
-    use geph5_broker_protocol::ExitDescriptor;
-    use isocountry::CountryCode;
-    use std::net::{Ipv4Addr, SocketAddr};
-
-    fn sample_exit() -> ExitDescriptor {
-        ExitDescriptor {
-            c2e_listen: SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 443)),
-            b2e_listen: SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 8443)),
-            country: CountryCode::USA,
-            city: "Test".to_string(),
-            load: 0.0,
-            expiry: 0,
+async fn scale_down_loop(ctx: AnyCtx<Config>) -> Infallible {
+    let pool = ctx.get(POOL);
+    let idle_threshold = rand_duration_secs(IDLE_THRESHOLD_SECS);
+    loop {
+        pool.notify
+            .wait_until(|| (pool.active_count() > 1).then_some(()))
+            .await;
+        let wait = pool.time_until_scale_down_eligible(idle_threshold);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        if let Some((retired_id, streams)) = pool.retire_for_scale_down(idle_threshold) {
+            let (active, total, active_streams) = pool.counts();
+            tracing::debug!(
+                session_id = retired_id, reason = "scale_down", streams, active,
+                draining = total.saturating_sub(active), active_streams,
+                "session retired to draining"
+            );
+        } else {
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     }
+}
 
-    #[test]
-    fn direct_session_does_not_report_bridge() {
-        let exit = sample_exit();
-        let direct_addr = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 443));
-        assert_eq!(bridge_addr_for_session(Some(direct_addr), &exit), None);
+async fn establish_and_activate(
+    ctx: &AnyCtx<Config>,
+    preferred_addr: Option<SocketAddr>,
+    timeout_time: Duration,
+    reason: &'static str,
+    bump_cooldown: bool,
+) -> anyhow::Result<u64> {
+    let mode = if preferred_addr.is_some() {
+        "preferred"
+    } else {
+        "full_race"
+    };
+    let hs = establish_session(ctx, preferred_addr, timeout_time).await?;
+    let session = hs.session;
+    let driver = geph5_rt::spawn(drive_active_session(ctx.clone(), session.clone()));
+
+    let pool = ctx.get(POOL);
+    pool.insert(
+        ActiveEntry {
+            session: session.clone(),
+            driver,
+        },
+        bump_cooldown,
+    );
+
+    let (active, total, active_streams) = pool.counts();
+    tracing::info!(
+        session_id = session.id, reason, mode, protocol = %session.connected_info.protocol,
+        bridge = %session.bridge_addr, exit = %session.exit_label, level = ?hs.level,
+        dial_ms = hs.dial_ms, auth_ms = hs.auth_ms,
+        active, draining = total.saturating_sub(active), active_streams,
+        "session connected"
+    );
+    Ok(session.id)
+}
+
+/// Drives an active session until its mux dies (or this task is cancelled on
+/// retire). Simultaneously competes for the per-exit `!bw-accounting-2` carrier
+/// lock so exactly one active session per exit carries accounting, handing off
+/// automatically on death or retirement.
+async fn drive_active_session(ctx: AnyCtx<Config>, session: Arc<Session>) {
+    let bw_fut = async {
+        match run_bw_carrier(ctx.clone(), session.clone()).await {}
+    };
+    let death: anyhow::Result<()> = (session.mux.wait_until_dead(), bw_fut).race().await;
+
+    let pool = ctx.get(POOL);
+    pool.remove_dead(session.id);
+    if session.death_logged.swap(true, Ordering::AcqRel) {
+        return;
     }
 
-    #[test]
-    fn bridged_session_reports_bridge() {
-        let exit = sample_exit();
-        let bridge_addr = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 9000));
-        assert_eq!(
-            bridge_addr_for_session(Some(bridge_addr), &exit),
-            Some(bridge_addr)
-        );
+    let lifetime = session.connected_at.elapsed();
+    let stats = session.mux.ping_stats();
+    let (active, total, active_streams) = pool.counts();
+    let err_msg = match death {
+        Err(e) => format!("{e:#}"),
+        Ok(()) => "mux closed".to_string(),
+    };
+    tracing::warn!(
+        session_id = session.id, bridge = %session.bridge_addr, exit = %session.exit_label,
+        lifetime_s = lifetime.as_secs(), srtt_ms = stats.map(|s| s.srtt.as_millis()),
+        jitter_ms = stats.map(|s| s.jitter.as_millis()), streams = session.open_streams(),
+        active, draining = total.saturating_sub(active), active_streams, err = %err_msg,
+        "session died"
+    );
+    if !session.mux.is_alive() || lifetime >= Duration::from_secs(5 * 60) {
+        record_session_health(&ctx, session.bridge_addr, lifetime);
     }
+}
 
-    #[test]
-    fn missing_remote_addr_does_not_report_bridge() {
-        let exit = sample_exit();
-        assert_eq!(bridge_addr_for_session(None, &exit), None);
-    }
-
-    #[test]
-    fn exit_log_label_uses_city_and_ip() {
-        let exit = sample_exit();
-        assert_eq!(exit_log_label(&exit), "Test/198.51.100.10");
-    }
-
-    #[test]
-    fn exit_log_label_falls_back_to_ip_when_city_missing() {
-        let mut exit = sample_exit();
-        exit.city.clear();
-        assert_eq!(exit_log_label(&exit), "198.51.100.10");
+async fn run_bw_carrier(ctx: AnyCtx<Config>, session: Arc<Session>) -> Infallible {
+    let _leader = session.accounting.acquire_carrier().await;
+    loop {
+        if !ctx.get(IS_PLUS).load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        match session.mux.open(b"!bw-accounting-2").await {
+            Ok(stream) => {
+                if let Err(err) =
+                    bw_accounting_client_loop(ctx.clone(), stream, session.accounting.clone()).await
+                {
+                    tracing::warn!(
+                        session_id = session.id,
+                        err = %format_args!("{err:#}"),
+                        "bw accounting stream ended"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    session_id = session.id,
+                    err = %format_args!("{err:#}"),
+                    "failed to open bw accounting stream on carrier"
+                );
+            }
+        }
+        if !session.mux.is_alive() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

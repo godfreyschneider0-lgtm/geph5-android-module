@@ -22,7 +22,7 @@ use crate::{
     ratelimit::RateLimiter,
 };
 
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 static ACTIVE_PROXY_TASKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -123,6 +123,7 @@ async fn open_tunnel(
     is_free: bool,
     stream: &mut picomux::Stream,
 ) -> anyhow::Result<OpenedTunnel> {
+    let start = Instant::now();
     let protocol = cmd.protocol().to_string();
     let dest_host = cmd.host().to_string();
     let filter: FilterOptions =
@@ -139,7 +140,6 @@ async fn open_tunnel(
 
     match protocol.as_str() {
         "tcp" => {
-            let start = Instant::now();
             let dest_tcp = dialer
                 .connect(dest_addrs.clone())
                 .timeout(Duration::from_secs(5))
@@ -170,7 +170,7 @@ async fn open_tunnel(
             if addr.port() == 53 {
                 let resp = RichTunnelResponse::Success {
                     resolved_addr: addr,
-                    open_ms: None,
+                    open_ms: Some(start.elapsed().as_millis() as u32),
                 };
                 if is_rich {
                     geph5_misc_rpc::write_prepend_length(&serde_json::to_vec(&resp)?, stream)
@@ -188,7 +188,7 @@ async fn open_tunnel(
 
             let resp = RichTunnelResponse::Success {
                 resolved_addr: addr,
-                open_ms: None,
+                open_ms: Some(start.elapsed().as_millis() as u32),
             };
             if is_rich {
                 geph5_misc_rpc::write_prepend_length(&serde_json::to_vec(&resp)?, stream).await?;
