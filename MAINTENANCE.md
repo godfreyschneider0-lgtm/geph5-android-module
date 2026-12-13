@@ -281,7 +281,10 @@ nix build .#geph5                     # Linux side of the same series
 
 The Nix build re-applies the whole series with `git apply` in a clean sandbox,
 so it doubles as an independent check that the regenerated patches still land
-exactly; it also validates the merged `Cargo.lock` via `--locked`. After a BASE
+exactly; it also diffs the tree's `Cargo.lock` against the one the vendor
+directory was built from, so a fork lock that does not match the patched
+`Cargo.toml`s fails loudly (the derivation seeds the tree with the repo's lock
+in `prePatch` — see `nix/package.nix`). After a BASE
 bump the first run fails on the source hash — paste the `got: sha256-…` into
 `upstreamHash` in `flake.nix` (see `nix/README.md#updating`) and rebuild.
 
@@ -323,6 +326,7 @@ from something other than a released app build, say so and why in a note.
 |---|---|---|---|---|
 | 2026-10-06 | 5.9.1 (`gephgui-pkg` tag `v5.9.1`) | `1f65e9e` | 0.4.2 | `geph5-ksu-v0.4.2` |
 | 2026-11-23 | 5.9.3 (`dl.geph.io` `android-stable`, no public tag) | `cf2d90f` | 0.5.5 | `geph5-ksu-v0.5.5` |
+| 2026-12-13 | 5.9.4 (`dl.geph.io` `android-stable`, no public tag) | `f925cab` | 0.5.7 | `geph5-ksu-v0.5.7` |
 
 **Note on 5.9.3** — the base came from geph5 `master` HEAD, not from a tag,
 because upstream stopped pushing tags after `v5.9.1` (fingerprint check in §5
@@ -331,6 +335,22 @@ step 0). The merge conflicted only in `libraries/geph5-misc-rpc/Cargo.toml`
 but fresh index/context lines. The workspace moved to `edition = "2024"` and
 SQLx 0.9 in this jump — that is the biggest upstream change the series has
 absorbed so far.
+
+**Note on 5.9.4** — first sync where CI triage caught real drift instead of
+context noise (`upstream-sync` run 49010527928, issue #4): `patches/0005` and
+`patches/0007` rejected against `f925cab`. Upstream's `abc647b`/`bf9e16a`
+("Simplify geph5-app Windows and macOS VPN backends", multi-session engine)
+lifted every per-platform `cfg` block out of `vpn.rs` into a uniform backend
+interface (`setup`/`reconcile`/`packet_mode`/`bind_indices`/`phys_dns`/
+`wait_network_change`, all taking `allow_lan` and `service_user`). Android
+still resolves to the `linux` backend, so patch 0005 shrank from twelve cfg
+attributes to the three selection points at the top of the file, and `vpn.rs`
+no longer needs touching when the backends change again. `patches/0007`
+conflicted only on context (broker-protocol 0.5.7, sillad-meeklike 0.2.4,
+new scopeguard in `geph5-misc-rpc`). The merged `Cargo.lock` needed one
+`cargo update -w` line (`libc` for the android `geph5-misc-rpc` target table)
+on top of upstream's lock. The known "requires a service user" limit for
+full-tunnel mode is unchanged.
 
 ## 6. Changing the series itself
 

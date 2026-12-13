@@ -45,6 +45,16 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # introduces (libc on geph5-app / geph5-misc-rpc for the android cfg arms).
   cargoLock.lockFile = ../Cargo.lock;
 
+  # nixpkgs' cargoSetupPostPatchHook diffs the tree's Cargo.lock against the
+  # one inside the vendor directory (built from the fork's lock above) and
+  # aborts on any difference. The pristine upstream tarball still carries
+  # upstream's lock, so seed the tree with the fork's before the series is
+  # applied — otherwise a lock delta that is *intentional* (the android libc
+  # table has no upstream counterpart) looks like a stale cargoHash.
+  prePatch = ''
+    cp ${../Cargo.lock} Cargo.lock
+  '';
+
   postPatch =
     # 1. The series, exactly as apply-patches.sh applies it for the Android
     #    build: git apply (never GNU patch with fuzz), strictly in filename

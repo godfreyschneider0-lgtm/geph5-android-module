@@ -2255,6 +2255,7 @@ dependencies = [
  "ed25519-dalek",
  "geph5-broker-protocol",
  "geph5-rt",
+ "libc",
  "nanorpc",
  "nanorpc-sillad",
  "pin-project",

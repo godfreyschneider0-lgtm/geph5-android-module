@@ -44,4 +44,6 @@ Nothing version-specific lives in `nix/`. After syncing the series to a new
 `patches/BASE` (see `../MAINTENANCE.md`), the first `nix build` fails with a
 hash mismatch for the new upstream tarball — paste the `got: sha256-…` into
 `upstreamHash` in `../flake.nix` and rebuild. The version is read from the
-workspace `Cargo.toml`, and the Cargo.lock comes from the repo root.
+workspace `Cargo.toml`, and the Cargo.lock comes from the repo root: it is
+copied into the pristine tree in `prePatch`, because the vendored dependency
+set is built from it and nixpkgs refuses to build when the two locks differ.

@@ -13,7 +13,7 @@ the PAC constant itself.
  1 file changed, 12 insertions(+), 2 deletions(-)
 
 diff --git a/binaries/geph5-app/src/supervisor.rs b/binaries/geph5-app/src/supervisor.rs
-index 42257e3..d2faffc 100644
+index be0981b..a137879 100644
 --- a/binaries/geph5-app/src/supervisor.rs
 +++ b/binaries/geph5-app/src/supervisor.rs
 @@ -19,7 +19,17 @@ use crate::platform::{self, EngineLaunch, EngineRole, PacketMode, SpawnedEngine}

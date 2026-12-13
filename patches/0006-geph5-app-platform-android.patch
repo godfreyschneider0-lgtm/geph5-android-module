@@ -55,7 +55,7 @@ full-tunnel on both would fight over the kill switch regardless of paths.
  1 file changed, 72 insertions(+), 27 deletions(-)
 
 diff --git a/binaries/geph5-app/src/platform.rs b/binaries/geph5-app/src/platform.rs
-index befe6c6..7e80a8c 100644
+index 7e57125..00a64c9 100644
 --- a/binaries/geph5-app/src/platform.rs
 +++ b/binaries/geph5-app/src/platform.rs
 @@ -36,7 +36,7 @@ pub(crate) fn set_system_proxy(
@@ -328,7 +328,7 @@ index befe6c6..7e80a8c 100644
  fn chown_recursive(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
      let metadata = std::fs::symlink_metadata(path)?;
      chown_path(path, uid, gid)?;
-@@ -1374,7 +1419,7 @@ fn wait_for_processes(processes: &[ProcessWaitHandle]) -> anyhow::Result<()> {
+@@ -1268,7 +1313,7 @@ pub(crate) fn kill_child(mut child: Child) {
  }
  
  pub(crate) fn register_manager() -> anyhow::Result<()> {
@@ -337,7 +337,7 @@ index befe6c6..7e80a8c 100644
      {
          const NAME: &str = "geph-manager.service";
          const PATH: &str = "/etc/systemd/system/geph-manager.service";
-@@ -1454,7 +1499,7 @@ pub(crate) fn register_manager() -> anyhow::Result<()> {
+@@ -1325,7 +1370,7 @@ pub(crate) fn register_manager() -> anyhow::Result<()> {
  }
  
  pub(crate) fn unregister_manager() -> anyhow::Result<()> {
@@ -346,7 +346,7 @@ index befe6c6..7e80a8c 100644
      {
          const NAME: &str = "geph-manager.service";
          const PATH: &str = "/etc/systemd/system/geph-manager.service";
-@@ -1516,7 +1561,7 @@ pub(crate) fn unregister_manager() -> anyhow::Result<()> {
+@@ -1387,7 +1432,7 @@ pub(crate) fn unregister_manager() -> anyhow::Result<()> {
      }
  }
  

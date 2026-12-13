@@ -19,7 +19,7 @@ this repo is ours outright and is never patched onto anything:
 | `binaries/geph5-app/{Cargo.toml,src/{cli,client,platform,supervisor,manager}.rs}` | **patched** |
 | `libraries/geph5-misc-rpc/{Cargo.toml,src/manager_control.rs}` | **patched** |
 
-Current series: 9 patches, +195/−49 lines across 9 files. Each patch header
+Current series: 9 patches, +192/−41 lines across 9 files. Each patch header
 states what the change does, how fragile it is, and what it deliberately leaves
 unfixed.
 
@@ -28,13 +28,14 @@ unfixed.
 A Geph *app* version is not a geph5 *crate* version.
 
 - `patches/BASE` is the geph5 commit the series is written against — today
-  `cf2d90f` (geph5 `master` HEAD at release time), workspace version `0.5.5`.
+  `f925cab` (geph5 `master` HEAD at release time), workspace version `0.5.7`.
 - `patches/APP_VERSION` is the app release that commit corresponds to — today
-  **5.9.3**.
+  **5.9.4**.
 
 Upstream's old rule ("the base is the submodule pin of the newest
 `gephgui-pkg` tag") no longer resolves anything: public tags stop at `v5.9.1`
-(2026-09-27) while 5.9.3 shipped 2026-11-23 built from geph5 `master`. Releases
+(2026-09-27) while 5.9.4 was announced 2026-12-11 and built from geph5
+`master`. Releases
 are cut on upstream's own machines and published to
 `https://dl.geph.io/geph-releases/metadata.yaml`.
 
@@ -124,11 +125,11 @@ applied, since `client.rs` calls into `platform.rs`.
 
 ## Known Android limitations (not patch bugs)
 
-- **Full-tunnel VPN does not come up on Android.** `vpn.rs` requires a service
-  user before calling `backend::setup`, and `ensure_service_user()` returns
-  `None` on Android because there is no `useradd`. The nftables kill-switch is
-  also unavailable (no `nft`). Proxy (SOCKS5/HTTP) and auto-proxy mode do not go
-  through this path and work fully.
+- **Full-tunnel VPN does not come up on Android.** The linux backend
+  (`vpn/linux.rs`) requires a service-user uid before `setup`/`reconcile`, and
+  `ensure_service_user()` returns `None` on Android because there is no
+  `useradd`. The nftables kill-switch is also unavailable (no `nft`). Proxy
+  (SOCKS5/HTTP) and auto-proxy mode do not go through this path and work fully.
 - **`register-manager` / `unregister-manager` error on Android** — they are
   systemd/launchd/Scheduled Task paths. The module autostarts via `service.sh`.
 

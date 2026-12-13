@@ -12,10 +12,10 @@ construction and patch 0008 will need re-deriving anyway.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/binaries/geph5-app/src/manager.rs b/binaries/geph5-app/src/manager.rs
-index 8834929..7dc85dd 100644
+index 24e2d08..9e6167f 100644
 --- a/binaries/geph5-app/src/manager.rs
 +++ b/binaries/geph5-app/src/manager.rs
-@@ -270,7 +270,7 @@ impl ManagerImpl {
+@@ -271,7 +271,7 @@ impl ManagerImpl {
  
  /// Configure (or clear) the given session's system proxy off the reactor thread.
  async fn apply_proxy(session: Option<SessionContext>, connected: bool) -> Result<(), String> {

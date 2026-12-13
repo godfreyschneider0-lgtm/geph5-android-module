@@ -60,9 +60,9 @@ set, so the default `geph5` instance behaves like stock upstream.
 
 ```bash
 # desktop already produced it alongside the zips:
-adb push android/dist/geph5_0.5.5-1_aarch64.deb /data/local/tmp/
+adb push android/dist/geph5_0.5.7-1_aarch64.deb /data/local/tmp/
 # in Termux (also install the Termux:Boot app once):
-pkg install /data/local/tmp/geph5_0.5.5-1_aarch64.deb
+pkg install /data/local/tmp/geph5_0.5.7-1_aarch64.deb
 gephsvc login && gephsvc connect         # socks5 127.0.0.1:9929, http 127.0.0.1:9930
 ```
 
@@ -103,7 +103,7 @@ to look at — it is not an NDK version problem.
 2. **One-shot ADB install** (auto-detects ksud / magisk / apd):
 
    ```bash
-   ./android/install.sh android/dist/geph5-ksu-v0.5.5-arm64.zip
+   ./android/install.sh android/dist/geph5-ksu-v0.5.7-arm64.zip
    ```
 
 3. **Magisk CLI**: `adb push ... /data/local/tmp/ && adb shell su -c 'magisk --install-module /data/local/tmp/geph5-ksu.zip'`
@@ -175,21 +175,22 @@ Full rationale, the patch ordering, and the operational traps are in
 ### Which version is this?
 
 A Geph *app* release is not a geph5 *crate* version. The current base is
-`patches/BASE` = `cf2d90f`, geph5 `master` HEAD as of the Geph **5.9.3**
-release, whose workspace version is `0.5.5` — so the module zip is named
-`v0.5.5` even though it ships Geph 5.9.3.
+`patches/BASE` = `f925cab`, geph5 `master` HEAD as of the Geph **5.9.4**
+release, whose workspace version is `0.5.7` — so the module zip is named
+`v0.5.7` even though it ships Geph 5.9.4.
 
 `patches/APP_VERSION` names the app release the series was last synced to.
 Upstream stopped tagging `gephgui-pkg` after `v5.9.1`; releases are now built
-from geph5 `master` and published to `dl.geph.io` (5.9.3 shipped 2026-11-23
-with 0.5.5-era code). The authoritative pin history is the version ledger in
+from geph5 `master` and published to `dl.geph.io` (5.9.4 was announced
+2026-12-11 and carries 0.5.7-era code). The authoritative pin history is the
+version ledger in
 [MAINTENANCE.md](MAINTENANCE.md); to resolve an app release to a base commit
 yourself, see [MAINTENANCE.md](MAINTENANCE.md) §5, Step 0.
 
 ## Notes and limitations
 
-- **Full-tunnel VPN does not work on Android.** `vpn.rs` requires a service user
-  before setting up the backend, and Android has no `useradd`; the nftables
+- **Full-tunnel VPN does not work on Android.** The linux VPN backend requires
+  a service-user uid, and Android has no `useradd`; the nftables
   kill-switch is also unavailable (no `nft`). **Proxy (SOCKS5/HTTP) and
   auto-proxy mode are fully supported** and are what this module is for.
 - You must log in once (`gephctl login`) before you can connect. `gephctl
